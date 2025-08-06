@@ -1,0 +1,195 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <title>Live Soccer Matches JSON with Auto Upload</title>
+  <style>
+    body {
+      margin: 1em;
+      font-family: monospace;
+      background: #121212;
+      color: #00ffcc;
+      white-space: pre-wrap;
+      word-wrap: break-word;
+    }
+  </style>
+</head>
+<body>
+
+<pre id="jsonOutput">Loading live soccer data...</pre>
+
+<script>
+  class ESPNSoccerExtractor {
+    constructor() {
+      this.leagues = [
+        { id: 'eng.1', name: 'Premier League' },
+        { id: 'esp.1', name: 'La Liga' },
+        { id: 'ita.1', name: 'Serie A' },
+        { id: 'ger.1', name: 'Bundesliga' },
+        { id: 'fra.1', name: 'Ligue 1' }
+      ];
+      this.allMatches = [];
+      this.dataReady = false;
+    }
+
+    async loadData() {
+      const promises = this.leagues.map(league => this.fetchLeagueJSONP(league));
+      const results = await Promise.allSettled(promises);
+      this.allMatches = [];
+
+      results.forEach(result => {
+        if(result.status === 'fulfilled' && result.value) {
+          this.allMatches.push(...result.value);
+        }
+      });
+
+      this.dataReady = true;
+      return true;
+    }
+
+    fetchLeagueJSONP(league) {
+      return new Promise(resolve => {
+        const callbackName = `espnCallback_${league.id.replace(/\./g,'_')}_${Date.now()}_${Math.floor(Math.random() * 10000)}`;
+        const timeout = setTimeout(() => {
+          delete window[callbackName];
+          resolve([]);
+        }, 10000);
+
+        window[callbackName] = (data) => {
+          clearTimeout(timeout);
+          delete window[callbackName];
+          try {
+            const matches = this.parseESPNData(data, league.name);
+            resolve(matches);
+          } catch {
+            resolve([]);
+          }
+          if(script.parentNode) script.parentNode.removeChild(script);
+        };
+
+        const script = document.createElement('script');
+        script.src = `https://site.api.espn.com/apis/site/v2/sports/soccer/${league.id}/scoreboard?limit=100&callback=${callbackName}`;
+        script.async = true;
+        script.onerror = () => {
+          clearTimeout(timeout);
+          delete window[callbackName];
+          resolve([]);
+          if(script.parentNode) script.parentNode.removeChild(script);
+        };
+
+        document.head.appendChild(script);
+      });
+    }
+
+    parseESPNData(data, leagueName) {
+      if (!data || !data.events) return [];
+      return data.events.map(event => {
+        const comp = event.competitions?.[0];
+        const competitors = comp?.competitors || [];
+        if (competitors.length < 2) return null;
+
+        const home = competitors.find(c => c.homeAway === 'home');
+        const away = competitors.find(c => c.homeAway === 'away');
+        if (!home || !away) return null;
+
+        const statusType = comp?.status?.type || {};
+        const rawStatus = statusType.name || 'STATUS_SCHEDULED';
+        let displayStatus = statusType.description || 'Scheduled';
+
+        if (rawStatus.includes('SCHEDULED')) displayStatus = 'Scheduled';
+        else if (rawStatus.includes('PROGRESS') || rawStatus.includes('HALFTIME')) displayStatus = 'Live';
+        else if (rawStatus.includes('FINAL') || rawStatus.includes('POST')) displayStatus = 'FT';
+
+        return {
+          id: event.id,
+          league: leagueName,
+          teams: [home.team?.displayName || 'Home', away.team?.displayName || 'Away'],
+          score: `${home.score || '0'} - ${away.score || '0'}`,
+          status: displayStatus,
+          raw_status: rawStatus,
+          date: event.date,
+          time: event.date ? new Date(event.date).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) : '',
+          venue: comp?.venue?.fullName || 'TBD'
+        };
+      }).filter(m => m !== null);
+    }
+
+    getAllMatchesData() {
+      return {
+        success: true,
+        lastUpdate: new Date().toISOString(),
+        total: this.allMatches.length,
+        matches: this.allMatches
+      };
+    }
+  }
+
+  const espnExtractor = new ESPNSoccerExtractor();
+  const output = document.getElementById('jsonOutput');
+
+  // Your GitHub repo info + token
+  const GITHUB_REPO = "Vicecap/Mates";  // Change if different
+  const GITHUB_TOKEN = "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";  // Your token
+
+  // Upload JSON file to GitHub
+  async function uploadToGitHub(fileName, jsonData) {
+    const url = `https://api.github.com/repos/${GITHUB_REPO}/contents/${fileName}`;
+
+    // Try to get current SHA (if file exists)
+    let sha = null;
+    try {
+      const getResp = await fetch(url, {
+        headers: { Authorization: `token ${GITHUB_TOKEN}` }
+      });
+      if (getResp.status === 200) {
+        const data = await getResp.json();
+        sha = data.sha;
+      }
+    } catch (e) {
+      console.warn("No existing file, will create new.");
+    }
+
+    const payload = {
+      message: "Auto-update matches.json",
+      content: btoa(unescape(encodeURIComponent(JSON.stringify(jsonData, null, 2)))),
+      ...(sha && { sha })
+    };
+
+    const resp = await fetch(url, {
+      method: "PUT",
+      headers: {
+        Authorization: `token ${GITHUB_TOKEN}`,
+        "Content-Type": "application/json"
+      },
+      body: JSON.stringify(payload)
+    });
+
+    if (resp.ok) {
+      console.log("✅ Uploaded matches.json to GitHub successfully!");
+    } else {
+      const error = await resp.text();
+      console.error("❌ Failed to upload to GitHub:", error);
+    }
+  }
+
+  async function updateData() {
+    output.textContent = 'Loading live soccer data...';
+    await espnExtractor.loadData();
+    if (espnExtractor.dataReady) {
+      const json = espnExtractor.getAllMatchesData();
+      output.textContent = JSON.stringify(json, null, 2);
+
+      // Auto-upload to GitHub
+      await uploadToGitHub("matches.json", json);
+    } else {
+      output.textContent = 'Failed to load live data';
+    }
+  }
+
+  // Initial load & auto-update every 5 minutes
+  updateData();
+  setInterval(updateData, 300000);
+</script>
+
+</body>
+</html>
